@@ -1,15 +1,11 @@
 // TODOs
 // - [ ] look into the builtin allocators
 // - [ ] look into delete, free_all, and how to trace memory
-// - [ ] defer vs atexit
-// - [ ] no more os/psx.exit
 // - [ ] unicode.is_control
-// - [ ] better error handling
+// - [ ] better (+ more?) error handling
 // - [ ] consider moving stuff out of main
 // - [ ] maybe read about stuff
 // - [ ] moar comments
-
-#+vet style cast tabs 
 
 package kilo
 
@@ -54,8 +50,7 @@ PAGE_DOWN :: 1007
 DEL_KEY :: 1008
 
 // In the terminal, pressing ctrl+key strips the upper 3 bits of the byte
-// representation of the key, and sends that. You can use this proc to
-// get the byte of a key if pressed after a ctrl
+// representation of the key, and sends that.
 CTRL_Q :: 'Q' & 0x1f
 
 Row :: struct {
@@ -68,9 +63,11 @@ State :: struct {
 	orig_term:       psx.termios, // To remember original terminal state
 	sb:              str.Builder, // To construct the string we print to the terminal
 	status_msg:      [80]byte, // To display messages to the user (e.g., for search)
+	status_msg_len:  int, // The length of the written status message (used for truncating)
 	status_msg_time: time.Tick, // To hide the printed status message after a while
 	file_rows:       [dynamic]Row, // Holds the text of the loaded file
 	filename:        string, // Filename of the loaded file
+	logs_filename:   string, // Filename to store logs
 	n_screen_cols:   int, // Available cols in the terminal
 	n_screen_rows:   int, // Available rows in the terminal
 	file_row_offset: int, // The row of the file the user is currently scrolled to
@@ -82,12 +79,23 @@ State :: struct {
 
 g_state: State
 
+die :: proc (format: string, args: ..any) -> ! {
+	// Clean everything up
+	os.write_string(os.stdout, string(CLEAR_SCREEN + CURSOR_TOP_LEFT))
+	// We're in raw mode, so we need to explicitly do \r\n,
+	// because we've unset OPOST
+	fmt.eprintf(format, ..args)
+	fmt.eprint("\r\n")
+	// We have to use psx.exit instead of, e.g., os.exit, to make sure that
+	// the atexit we registered to disable the raw mode is not skipped.
+	// TODO: Check if we can use defer instead
+	psx.exit(1)
+}
+
 enable_raw_mode :: proc() {
 	// Grab current terminal state
 	if psx.tcgetattr(psx.STDIN_FILENO, &g_state.orig_term) != .OK {
-		fmt.eprintfln("tcgetattr failure: %s", psx.strerror(psx.errno()))
-		// TODO: clear_screen() here?
-		psx.exit(1)
+		die("tcgetattr failure: %s", psx.strerror(psx.errno()))
 	}
 	// Make sure to cleanup
 	psx.atexit(disable_raw_mode)
@@ -100,7 +108,7 @@ enable_raw_mode :: proc() {
 	//          (disable canonical mode)
 	//  IEXTEN: so that Ctrl+V doesn't get special treatment
 	//  ISIG:   so that INT, QUIT, SUSP, DSUSP (e.g., Ctrl+C/Ctrl+Z) don't generate signals
-	//  OPOST:  so that newline ('\n') isn't translated to newline + carriage return ("\n\r")
+	//  OPOST:  so that newline ('\n') isn't translated to carriage return + newline ("\r\n")
 	//          (disable output processing)
 	//  BRKINT, INPCK, ISTRIP: more ancient stuff
 	// Add
@@ -118,8 +126,7 @@ enable_raw_mode :: proc() {
 	// TCSAFLUSH discards received, still not read, input, before applying the change,
 	// so we don't leak any input after cleanup
 	if psx.tcsetattr(psx.STDIN_FILENO, .TCSAFLUSH, &raw) != .OK {
-		fmt.eprintfln("tcsetattr failure: %s", psx.strerror(psx.errno()))
-		psx.exit(1)
+		die("tcsetattr failure: %s", psx.strerror(psx.errno()))
 	}
 }
 
@@ -131,7 +138,7 @@ cursor_x_to_rcursor_x :: proc (row: Row, cursor_x: int) -> (rcursor_x: int) {
 	rcursor_x = 0
 	for idx in 0..<cursor_x {
 		if row.raw[idx] == '\t' {
-			rcursor_x += (TAB_STOP - 1) - (rcursor_x & TAB_STOP)
+			rcursor_x += (TAB_STOP - 1) - (rcursor_x % TAB_STOP)
 		}
 		rcursor_x += 1
 	}
@@ -139,45 +146,47 @@ cursor_x_to_rcursor_x :: proc (row: Row, cursor_x: int) -> (rcursor_x: int) {
 }
 
 update_row :: proc (r: ^Row) {
-	n_tabs := 0
+	clear(&r.render)
 	for b in r.raw {
 		if b == '\t' {
-			n_tabs += 1
-		}
-	}
-	resize(&r.render, len(r.raw) + n_tabs * (TAB_STOP - 1) + 1)
-	render_idx := 0
-	for b in r.raw {
-		if b == '\t' {
-			r.render[render_idx] = ' '
-			render_idx += 1
-			for ; render_idx % TAB_STOP != 0 ; {
-				r.render[render_idx] = ' '
-				render_idx += 1
+			append(&r.render, ' ')
+			for len(r.render) % TAB_STOP != 0 {
+				append(&r.render, ' ')
 			}
 		} else {
-			r.render[render_idx] = b
-			render_idx += 1
+			append(&r.render, b)
 		}
 	}
 }
 
-open_file :: proc (filename: string) -> bool {
+// TODO: move row append and inject to separate procs
+// TODO: double check if we need to split in insert row, append row, etc.
+insert_character :: proc (b: byte) {
+	if g_state.cursor_y == len(g_state.file_rows) {
+		append(&g_state.file_rows, Row{})
+	}
+	current_row := &g_state.file_rows[g_state.cursor_y]
+	at := clamp(g_state.cursor_x, 0, len(current_row.raw))
+	inject_at(&current_row.raw, at, b)
+	update_row(current_row)
+	g_state.cursor_x += 1
+}
+
+open_file :: proc (filename: string) {
 	data, err := os.read_entire_file(filename, context.allocator)
 	if err != nil {
-		fmt.eprintfln("read_entire_file failure: %v", err)
-		return false
+		die("read_entire_file failure: %v", err)
 	}
 	defer delete(data)
 	it := data
 	for line in bytes.split_iterator(&it, {'\n'}) {
 		row := Row{}
-		append(&row.raw, ..line)
+		append(&row.raw, ..bytes.trim_right(line, {'\r'}))
+		update_row(&row)
 		append(&g_state.file_rows, row)
 	}
 	delete(g_state.filename)
 	g_state.filename = str.clone(filename)
-	return true
 }
 
 init :: proc() {
@@ -198,12 +207,12 @@ init :: proc() {
 	if linux.ioctl(psx.STDOUT_FILENO, linux.TIOCGWINSZ, uintptr(&ws)) == 0 {
 		w := int(ws.col)
 		h := int(ws.row)
-		ensure(w > 0 && h > 0)
+		if w <= 0 || h <= 0 {
+			die("Terminal reported zero window size", psx.strerror(psx.errno()))
+		}
 		g_state.n_screen_cols, g_state.n_screen_rows = w, h
 	} else {
-		fmt.eprintfln("ioctl failure: %s", psx.strerror(psx.errno()))
-		// TODO: clear_screen() here?
-		psx.exit(1)
+		die("ioctl failure: %s", psx.strerror(psx.errno()))
 	}
 
 	// Second-to-last row is reserved for the statusline.
@@ -211,6 +220,20 @@ init :: proc() {
 	g_state.n_screen_rows -= 2
 
 	g_state.sb = str.builder_make()
+
+	// Used for logging: we log to a file since printing to stdout isn't
+	// really practical here
+	g_state.logs_filename = "logs"
+}
+
+log :: proc(format: string, args: ..any) -> (ok: bool) {
+	f, err := os.open(g_state.logs_filename, os.File_Flags{.Append,.Create,.Write})
+	if err != nil {
+		return
+	}
+	defer os.close(f)
+	fmt.fprintfln(f, format, ..args)
+	return true
 }
 
 // Adapted from core/unicode/letter.odin.
@@ -297,18 +320,13 @@ move_cursor :: proc(key: int) {
 
 	switch key {
 	case ARROW_LEFT:
-		// TODO: The original post doesn't check this, leading to a crush when indexing
-		// g_state.file_rows[g_state.cursor_y] below, when g_state.file_rows is empty.
-		// Make sure to revisit later
-		if len(g_state.file_rows) > 0 {
-			if g_state.cursor_x > 0 {
-				g_state.cursor_x -= 1
-			// If already at the leftmost of the line, and there's another line above,
-			} else if g_state.cursor_y > 0 {
-				// move all the way to the end of the previous line
-				g_state.cursor_y -= 1
-				g_state.cursor_x = len(g_state.file_rows[g_state.cursor_y].raw)
-			}
+		if g_state.cursor_x != 0 {
+			g_state.cursor_x -= 1
+		// If already at the leftmost of the line, and there's another line above,
+		} else if g_state.cursor_y > 0 {
+			// move all the way to the end of the previous line
+			g_state.cursor_y -= 1
+			g_state.cursor_x = len(g_state.file_rows[g_state.cursor_y].raw)
 		}
 	case ARROW_DOWN:
 		if g_state.cursor_y < len(g_state.file_rows) {
@@ -319,10 +337,10 @@ move_cursor :: proc(key: int) {
 			g_state.cursor_y -= 1
 		}
 	case ARROW_RIGHT:
-		// We allow cursor_y to be one past the end of the row,
-		// so that the user can append text
 		if g_state.cursor_y < len(g_state.file_rows) {
 			current_row := g_state.file_rows[g_state.cursor_y]
+			// We allow cursor_x to be one past the end of the row,
+			// so that the user can append text
 			if g_state.cursor_x < len(current_row.raw) {
 				g_state.cursor_x += 1
 			// If already at the rightmost of the line, and there's another line below,
@@ -339,16 +357,17 @@ move_cursor :: proc(key: int) {
 	if g_state.cursor_y < len(g_state.file_rows) {
 		current_row := g_state.file_rows[g_state.cursor_y]
 		g_state.cursor_x = min(g_state.cursor_x, len(current_row.raw))
+	} else {
+		g_state.cursor_x = 0
 	}
 }
 
-process_keypress :: proc() -> bool {
-	keep_running := true
+process_keypress :: proc() -> (keep_running: bool) {
 	b, ok := read_key()
 	if ok {
 		switch b {
 		// Ctrl+Q to exit
-		case CTRL_Q: keep_running = false
+		case CTRL_Q: return
 		case ARROW_LEFT: fallthrough
 		case ARROW_DOWN: fallthrough
 		case ARROW_UP: fallthrough
@@ -378,11 +397,12 @@ process_keypress :: proc() -> bool {
 					move_cursor(ARROW_DOWN)
 				}
 			}
+		case: insert_character(byte(b))
 		}
 	} else {
-		keep_running = false
+		return
 	}
-	return keep_running
+	return true
 }
 
 scroll :: proc() {
@@ -406,9 +426,6 @@ scroll :: proc() {
 draw_rows :: proc(sb: ^str.Builder) {
 	for row in 0..<g_state.n_screen_rows {
 		file_row := row + g_state.file_row_offset
-		// TODO: This currently means we append a '~' in the bottom line of the screen,
-		// when we've got a file open and are scrolled all the way to the bottom.
-		// Check later if not addressed by the article.
 		if file_row >= len(g_state.file_rows) {
 			if row == g_state.n_screen_rows / 3 && len(g_state.file_rows) == 0 {
 				msg := WELCOME_MSG + VERSION
@@ -421,16 +438,15 @@ draw_rows :: proc(sb: ^str.Builder) {
 						str.write_byte(sb, ' ')
 					}
 				}
-				// Truncate welcome message if not enough rows
+				// Truncate welcome message if not enough cols
 				str.write_string(sb, msg[:min(len(msg), g_state.n_screen_cols)])
 			} else {
 				str.write_byte(sb, '~')
 			}
 		} else {
-			row := g_state.file_rows[file_row]
-			update_row(&row)
+			row := &g_state.file_rows[file_row]
 			start := min(g_state.file_col_offset, len(row.render))
-			end := max(start, len(row.render))
+			end := min(start + g_state.n_screen_cols, len(row.render))
 			str.write_string(sb, string(row.render[start:end]))
 		}
 		str.write_string(sb, CLEAR_LINE_AFTER_CURSOR)
@@ -477,12 +493,12 @@ draw_status_line :: proc(sb: ^str.Builder) {
 
 draw_message_line :: proc(sb: ^str.Builder) {
 	str.write_string(sb, CLEAR_LINE_AFTER_CURSOR)
-	msg_len := len(g_state.status_msg)
+	msg_len := g_state.status_msg_len
 	if msg_len > 0 {
 		n := min(msg_len, g_state.n_screen_cols)
 		elapsed := time.tick_diff(g_state.status_msg_time, time.tick_now())
 		if time.duration_seconds(elapsed) < 5 {
-			str.write_bytes(sb, g_state.status_msg[:])
+			str.write_bytes(sb, g_state.status_msg[:n])
 		}
 	}
 }
@@ -511,7 +527,7 @@ refresh_screen :: proc() {
 }
 
 set_status_msg :: proc(format: string, args: ..any) {
-	fmt.bprintf(g_state.status_msg[:], format, ..args)
+	g_state.status_msg_len = len(fmt.bprintf(g_state.status_msg[:], format, ..args))
 	g_state.status_msg_time = time.tick_now()
 }
 
@@ -519,9 +535,7 @@ main :: proc() {
 	enable_raw_mode()
 	init()
 	if (len(os.args) > 1) {
-		if !open_file(os.args[1]) {
-			return
-		}
+		open_file(os.args[1])
 	}
 
 	set_status_msg("HELP: Ctrl-Q to quit")

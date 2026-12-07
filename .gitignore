@@ -1,0 +1,5 @@
+build/
+# Used for printf debugging
+logs
+# Tutorial source from https://github.com/snaptoken/kilo-src
+kilo-src/
