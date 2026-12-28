@@ -65,39 +65,47 @@ DEL_KEY        :: 1008
 
 // In the terminal, pressing ctrl+key strips the upper 3 bits of the byte
 // representation of the key, and sends that.
+CTRL_F :: 'F' & 0x1f
 CTRL_H :: 'H' & 0x1f
 CTRL_L :: 'L' & 0x1f
 CTRL_Q :: 'Q' & 0x1f
 CTRL_S :: 'S' & 0x1f
+
+// Sentinel value for the row index in case there was no match
+NO_SEARCH_MATCH :: -1
 
 Row :: struct {
 	raw:    [dynamic]byte, // Holds the loaded text file
 	render: [dynamic]byte, // Holds the representation of raw rendered on screen (mainly for tabs)
 }
 
+Search_Direction :: enum{Forwards, Backwards}
+
 State :: struct {
-	in_stream:          io.Stream,       // Stream to STDIN
-	orig_term:          psx.termios,     // To remember original terminal state
-	sb:                 str.Builder,     // To construct the string we print to the terminal
-	status_msg:         [80]byte,        // To display messages to the user (e.g., for search)
-	status_msg_len:     int,             // The length of the written status message (used for truncating)
-	status_msg_time:    time.Tick,       // To hide the printed status message after a while
-	file_rows:          [dynamic]Row,    // Holds the text of the loaded file
-	filename:           string,          // Filename of the loaded file
-	file_dirty:         bool,            // Whether the loaded file was modified
-	quit_times:         int,             // If file dirty, the times the user has to quit before actually quitting
-	n_screen_cols:      int,             // Available cols in the terminal
-	n_screen_rows:      int,             // Available rows in the terminal
-	file_row_offset:    int,             // The row of the file the user is currently scrolled to
-	file_col_offset:    int,             // The col of the file the user is currently scrolled to
-	cursor_x:           int,             // Where the cursor lies along the X axis (inside the file)
-	cursor_y:           int,             // Where the cursor lies along the Y axis (inside the file)
-	rcursor_x:          int,             // Where the cursor likes along the X axis (inside the file, as rendered)
+	in_stream:          io.Stream,        // Stream to STDIN
+	orig_term:          psx.termios,      // To remember original terminal state
+	sb:                 str.Builder,      // To construct the string we print to the terminal
+	status_msg:         [80]byte,         // To display messages to the user (e.g., for search)
+	status_msg_len:     int,              // The length of the written status message (used for truncating)
+	status_msg_time:    time.Tick,        // To hide the printed status message after a while
+	file_rows:          [dynamic]Row,     // Holds the text of the loaded file
+	filename:           string,           // Filename of the loaded file
+	file_dirty:         bool,             // Whether the loaded file was modified
+	quit_times:         int,              // If file dirty, the times the user has to quit before actually quitting
+	n_screen_cols:      int,              // Available cols in the terminal
+	n_screen_rows:      int,              // Available rows in the terminal
+	file_row_offset:    int,              // The row of the file the user is currently scrolled to
+	file_col_offset:    int,              // The col of the file the user is currently scrolled to
+	cursor_x:           int,              // Where the cursor lies along the X axis (inside the file)
+	cursor_y:           int,              // Where the cursor lies along the Y axis (inside the file)
+	rcursor_x:          int,              // Where the cursor likes along the X axis (inside the file, as rendered)
+	search_direction:   Search_Direction, // Whether to search forwards or backwards
+	search_last_match_row_index:   int,              // Index to the row where the current match was found in
 }
 
 g_state: State
 
-die :: proc (format: string, args: ..any) -> ! {
+die :: proc(format: string, args: ..any) -> ! {
 	// Clean everything up
 	os.write_string(os.stdout, string(CLEAR_SCREEN + CURSOR_TOP_LEFT))
 	// We're in raw mode, so we need to explicitly do \r\n,
@@ -152,18 +160,45 @@ disable_raw_mode :: proc "c" () {
 	psx.tcsetattr(psx.STDIN_FILENO, .TCSAFLUSH, &g_state.orig_term)
 }
 
-cursor_x_to_rcursor_x :: proc (row: Row, cursor_x: int) -> (rcursor_x: int) {
+// Map the index of a char in row.raw (cursor_x) to the corresponding index
+// in row.render (rcursor_x). Needed since row.render contains TAB_STOP spaces
+// for each tab character in row.raw
+cursor_x_to_rcursor_x :: proc(row: Row, cursor_x: int) -> (rcursor_x: int) {
 	rcursor_x = 0
+	// Loop through row.raw, up to cursor_x, calculating corresponding
+	// rcursor_x as we go
 	for idx in 0..<cursor_x {
 		if row.raw[idx] == '\t' {
 			rcursor_x += (TAB_STOP - 1) - (rcursor_x % TAB_STOP)
 		}
 		rcursor_x += 1
 	}
+	// In case the provided cursor_x was out of range
 	return
 }
 
-update_row :: proc (r: ^Row) {
+// Map the index of a char in row.render (rcursor_x) to the corresponding
+// index in row.raw (cursor_x). Needed since row.render contains TAB_STOP
+// spaces for each tab character in row.raw
+rcursor_x_to_cursor_x :: proc(row: Row, rcursor_x: int) -> (cursor_x: int) {
+	current_rcursor_x := 0
+	// Loop through row.raw, calculating corresponding rcursor_x
+	// as we go,
+	for ; cursor_x < len(row.raw); cursor_x += 1 {
+		if row.raw[cursor_x] == '\t' {
+			current_rcursor_x += (TAB_STOP - 1) - (current_rcursor_x % TAB_STOP)
+		}
+		current_rcursor_x += 1
+		// and return when rcursor_x hits the given index
+		if current_rcursor_x > rcursor_x {
+			return
+		}
+	}
+	// In case the provided rcursor_x was out of range
+	return
+}
+
+update_row :: proc(r: ^Row) {
 	clear(&r.render)
 	for b in r.raw {
 		if b == '\t' {
@@ -188,7 +223,7 @@ insert_row :: proc(at: int, data: []byte) {
 	g_state.file_dirty = true
 }
 
-insert_newline :: proc () {
+insert_newline :: proc() {
 	// If we're at the beginning of a line,
 	if g_state.cursor_x == 0 {
 		// insert a blank line before the line we're on
@@ -210,7 +245,7 @@ insert_newline :: proc () {
 // TODO: Move row append and inject to separate procs
 // TODO: We need to check if we need to split in insert row, append row, etc.
 // NOTE: make sure we also do g_state.file_dirty = true inside append row
-insert_character :: proc (b: byte) {
+insert_character :: proc(b: byte) {
 	n_rows := len(g_state.file_rows)
 	if g_state.cursor_y == n_rows {
 		insert_row(n_rows, nil)
@@ -224,7 +259,7 @@ insert_character :: proc (b: byte) {
 }
 
 // TODO: split to row_del_character and editor_del_character?
-del_character :: proc () {
+del_character :: proc() {
 	// The cursor is after the end of the file, so there's nothing to delete
 	if g_state.cursor_y >= len(g_state.file_rows) {
 		return
@@ -266,7 +301,7 @@ del_character :: proc () {
 	}
 }
 
-open_file :: proc (filename: string) {
+open_file :: proc(filename: string) {
 	data, err := os.read_entire_file(filename, context.allocator)
 	if err != nil {
 		die("read_entire_file failure: %v", err)
@@ -293,10 +328,10 @@ write_file :: proc(filename: string, data: []byte) -> (err: os.Error) {
 }
 
 // Save modified, already-loaded file on disk (see open_file)
-save_file :: proc () -> (ok: bool) {
+save_file :: proc() -> (ok: bool) {
 	if g_state.filename == "" {
 		ret: bool
-		g_state.filename, ret = prompt("Save as: %s")
+		g_state.filename, ret = prompt("Save as: %s", nil)
 		if !ret {
 			set_status_msg("Save aborted")
 			return
@@ -319,6 +354,79 @@ save_file :: proc () -> (ok: bool) {
 		set_status_msg("%d bytes written to disk", len(buf))
 		g_state.file_dirty = false
 		return true
+	}
+}
+
+find_callback :: proc(query: string, key: int) {
+	if key == ENTER_KEY || key == ESC {
+		// Reset the search state to its defaults
+		g_state.search_direction = .Forwards
+		g_state.search_last_match_row_index = NO_SEARCH_MATCH
+		return
+	} else if key == ARROW_RIGHT || key == ARROW_DOWN {
+		g_state.search_direction = .Forwards
+	} else if key == ARROW_LEFT || key == ARROW_UP {
+		g_state.search_direction = .Backwards
+	} else {
+		// Reset the search state to its defaults
+		g_state.search_direction = .Forwards
+		g_state.search_last_match_row_index = NO_SEARCH_MATCH
+	}
+
+	// If there wasn't a last match, we search forwards for the next match
+	if g_state.search_last_match_row_index == NO_SEARCH_MATCH {
+		g_state.search_direction = .Forwards
+	}
+
+	// Search the loaded file contents for the query
+	b_query := transmute([]byte)query
+	current_match_index := g_state.search_last_match_row_index
+	current_row: Row
+	for _ in g_state.file_rows {
+		// Update the current row index according to the search direction
+		if g_state.search_direction == .Forwards {
+			current_match_index += 1
+		} else {
+			current_match_index -= 1
+		}
+
+		// Make sure the current index isn't out of bounds
+		current_match_index = clamp(current_match_index, 0, len(g_state.file_rows) - 1)
+
+		current_row = g_state.file_rows[current_match_index]
+		// Search the current row for the query
+		at := bytes.index(current_row.render[:], b_query)
+		// If there was a match,
+		if at >= 0 {
+			// Update the last match row index
+			g_state.search_last_match_row_index = current_match_index
+			// Place the cursor at the start of the match
+			g_state.cursor_y = current_match_index
+			g_state.cursor_x = rcursor_x_to_cursor_x(current_row, at)
+			// Set row offset so that we're scrolled all the way to the bottom of the file,
+			// so that `scroll` will scroll upwards at the next screen refresh, and the
+			// matching line will be at the top of the screen. That way, the user doesn't
+			// have to go looking for the matching line
+			g_state.file_row_offset = len(g_state.file_rows)
+			break
+		}
+	}
+}
+
+find :: proc() {
+	// Save cursor position to restore after search
+	saved_cx := g_state.cursor_x
+	saved_cy := g_state.cursor_y
+	saved_coloff := g_state.file_col_offset
+	saved_rowoff := g_state.file_row_offset
+
+	_, ok := prompt("Search: %s (Use ESC/Arrows/Enter)", find_callback)
+	// Restore cursor position if user aborted search
+	if !ok {
+		g_state.cursor_x = saved_cx
+		g_state.cursor_y = saved_cy
+		g_state.file_col_offset = saved_coloff
+		g_state.file_row_offset = saved_rowoff
 	}
 }
 
@@ -359,6 +467,8 @@ init :: proc() {
 	// while there are unsaved changes in the loaded file. If so, we ask the user
 	// to quit multiple times before finally letting them quit
 	g_state.quit_times = QUIT_TIMES
+
+	g_state.search_last_match_row_index = NO_SEARCH_MATCH
 }
 
 // We don't use this in release builds, since the OS can just reclaim
@@ -564,6 +674,7 @@ process_keypress :: proc() -> (should_quit: bool) {
 				g_state.cursor_x = len(current_row.raw)
 			}
 		}
+	case CTRL_F: find()
 	// Ctrl+H sends 8, which is the code backspace would send back in the day.
 	// We handle it as well, because why not
 	case BACKSPACE, CTRL_H: del_character()
@@ -728,7 +839,8 @@ set_status_msg :: proc(format: string, args: ..any) {
 	g_state.status_msg_time = time.tick_now()
 }
 
-prompt :: proc(prompt: string) -> (input: string, ok: bool) {
+prompt_callback :: proc(query: string, key: int)
+prompt :: proc(prompt: string, callback: prompt_callback) -> (input: string, ok: bool) {
 	sb := str.builder_make()
 	defer if !ok {
 		str.builder_destroy(&sb)
@@ -748,12 +860,18 @@ prompt :: proc(prompt: string) -> (input: string, ok: bool) {
 		case ESC:
 			{
 				set_status_msg("")
+				if callback != nil {
+					callback(str.to_string(sb), key)
+				}
 				return
 			}
 		case ENTER_KEY:
 			{
 				if str.builder_len(sb) > 0 {
 					set_status_msg("")
+					if callback != nil {
+						callback(str.to_string(sb), key)
+					}
 					return str.to_string(sb), true
 				}
 			}
@@ -761,6 +879,10 @@ prompt :: proc(prompt: string) -> (input: string, ok: bool) {
 			if key < 128 && !is_control(byte(key)) {
 				str.write_byte(&sb, byte(key))
 			}
+		}
+
+		if callback != nil {
+			callback(str.to_string(sb), key)
 		}
 	}
 }
@@ -772,7 +894,7 @@ _main :: proc() {
 		open_file(os.args[1])
 	}
 
-	set_status_msg("HELP: Ctrl-S = save | Ctrl-Q = quit")
+	set_status_msg("HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find")
 
 	for {
 		refresh_screen()
