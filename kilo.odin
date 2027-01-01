@@ -1,13 +1,3 @@
-// TODOs
-// - [ ] look into the builtin allocators
-// - [ ] look into delete, free_all, and how to trace memory
-// - [ ] unicode.is_control
-// - [ ] better (+ more?) error handling
-// - [ ] consider moving stuff out of main
-// - [ ] maybe read about stuff
-// - [ ] moar comments
-// - [ ] look into or_else, or_return, or_break, or_continue, one-line if/else
-
 package kilo
 
 import "core:bytes"
@@ -18,6 +8,7 @@ import "core:io"
 import "core:mem"
 
 import "core:os"
+import "core:slice"
 import str "core:strings"
 import "core:time"
 import "core:unicode"
@@ -38,8 +29,14 @@ TAB_STOP :: 8
 // changes to disk
 QUIT_TIMES :: 3
 
+STATUS_MAX_BUFFER_LENGTH :: 80
+
 // Escape sequences
-// https://vt100.net/docs/vt100-ug/contents.html
+
+// home:                https://vt100.net/docs/vt100-ug/contents.html
+// colors:              https://en.wikipedia.org/wiki/ANSI_escape_code#Select_Graphic_Rendition_parameters
+// color attributes:    https://vt100.net/docs/vt100-ug/chapter3.html#SGR
+
 // There's also core:terminal/ansi if you're into that
 CLEAR_SCREEN               :: "\x1b[2J"
 CLEAR_LINE_AFTER_CURSOR    :: "\x1b[K"
@@ -47,8 +44,17 @@ CURSOR_TOP_LEFT            :: "\x1b[H"
 CURSOR_TO_COORDS           :: "\x1b[%d;%dH"
 CURSOR_VISIBLE             :: "\x1b[?25h"
 CURSOR_INVISIBLE           :: "\x1b[?25l"
-INVERTED_COLORS            :: "\x1b[7m"
-NORMAL_COLORS              :: "\x1b[m"
+COLOR_ATTRIBUTES_INVERTED  :: "\x1b[7m"
+COLOR_ATTRIBUTES_RESET     :: "\x1b[m"
+SET_FOREGROUND_COLOR       :: "\x1b[%dm"
+COLOR_FOREGROUND_RED       :: 31
+COLOR_FOREGROUND_GREEN     :: 32
+COLOR_FOREGROUND_YELLOW    :: 33
+COLOR_FOREGROUND_BLUE      :: 34
+COLOR_FOREGROUND_MAGENTA   :: 35
+COLOR_FOREGROUND_CYAN      :: 36
+COLOR_FOREGROUND_WHITE     :: 37
+COLOR_FOREGROUND_DEFAULT   :: 39
 
 ESC            :: 0x1b
 ENTER_KEY      :: '\r'
@@ -74,33 +80,113 @@ CTRL_S :: 'S' & 0x1f
 // Sentinel value for the row index in case there was no match
 NO_SEARCH_MATCH :: -1
 
-Row :: struct {
-	raw:    [dynamic]byte, // Holds the loaded text file
-	render: [dynamic]byte, // Holds the representation of raw rendered on screen (mainly for tabs)
+// Sentinel value for the language syntax index in case there's
+// no syntax highlighting available
+NO_SYNTAX_HIGHLIGHTING :: -1
+
+// Sentinel value for when we haven't set a foreground color other
+// than the default one
+NO_FOREGROUND_COLOR_SET :: -1
+
+Highlight_Group :: enum u8 {
+	NORMAL,            // default
+	COMMENT,           // syntax differs according to language
+	MULTILINE_COMMENT, // syntax differs according to language
+	KEYWORD,           // typically used for language-specific keywords, e.g., "for"
+	TYPE,              // typically used for language-specific types, e.g., "int"
+	STRING,            // either single (') or double (") quotes
+	NUMBER,            // numbers, including decimals
+	MATCH,             // editor search (Ctrl + F) query match result
 }
 
+// What highlight groups should be highlighted/applied
+// NOTE: Whether a syntax supports highlighting array Language_Syntax fields
+//       is determined by whether the respective array is empty or not.
+//       Similarly, for string Language_Syntax fields (e.g., single_line_comment_start)
+//       we check whether the string is empty or not
+Highlight_Rules :: enum {
+	HIGHLIGHT_NUMBERS,
+	HIGHLIGHT_STRINGS,
+}
+
+// For applying syntax highlighting according to filetype
+Language_Syntax :: struct {
+	name:                      string,
+	file_extensions:           []string,
+	single_line_comment_start: string, // What a single-line comment starts from (e.g., "//")
+	multi_line_comment_start:  string, // e.g., "/*"
+	multi_line_comment_end:    string, // e.g., "*/"
+	keywords:                  []string,
+	types:                     []string,
+	highlight_rules:           bit_set[Highlight_Rules],
+}
+
+@(rodata)
+g_syntax_list := [?]Language_Syntax {
+	{
+		"c",
+		// TODO: Make it work without dots for, e.g., Makefile
+		{".c", ".cpp", ".h", ".hpp"},
+		"//",
+		"/*",
+		"*/",
+		{
+			"switch", "case", "if", "else", "while", "for", "break", "continue", "return",
+			"struct", "union", "enum", "typedef", "class", "static",
+		},
+		{
+			"char", "short", "int", "long", "float", "double", "unsigned", "signed",
+			"void", "NULL",
+		},
+		{.HIGHLIGHT_NUMBERS, .HIGHLIGHT_STRINGS},
+	},
+	{
+		"odin",
+		{".odin"},
+		"//",
+		"/*",
+		"*/",
+		{},
+		{},
+		{.HIGHLIGHT_NUMBERS, .HIGHLIGHT_STRINGS},
+	},
+}
+
+Row :: struct {
+	raw:             [dynamic]byte,            // Loaded text file
+	render:          [dynamic]byte,            // Representation of raw rendered on screen (mainly for tabs)
+	highlight:       [dynamic]Highlight_Group, // What highlight group each character in render corresponds to
+	index:           int,                      // What the row's index is in g_state.file_rows
+	in_open_comment: bool,                     // Whether the row is inside an open multiline comment
+}
+
+// For the editor search (Ctrl + F)
 Search_Direction :: enum{Forwards, Backwards}
 
+// Global editor state
 State :: struct {
-	in_stream:          io.Stream,        // Stream to STDIN
-	orig_term:          psx.termios,      // To remember original terminal state
-	sb:                 str.Builder,      // To construct the string we print to the terminal
-	status_msg:         [80]byte,         // To display messages to the user (e.g., for search)
-	status_msg_len:     int,              // The length of the written status message (used for truncating)
-	status_msg_time:    time.Tick,        // To hide the printed status message after a while
-	file_rows:          [dynamic]Row,     // Holds the text of the loaded file
-	filename:           string,           // Filename of the loaded file
-	file_dirty:         bool,             // Whether the loaded file was modified
-	quit_times:         int,              // If file dirty, the times the user has to quit before actually quitting
-	n_screen_cols:      int,              // Available cols in the terminal
-	n_screen_rows:      int,              // Available rows in the terminal
-	file_row_offset:    int,              // The row of the file the user is currently scrolled to
-	file_col_offset:    int,              // The col of the file the user is currently scrolled to
-	cursor_x:           int,              // Where the cursor lies along the X axis (inside the file)
-	cursor_y:           int,              // Where the cursor lies along the Y axis (inside the file)
-	rcursor_x:          int,              // Where the cursor likes along the X axis (inside the file, as rendered)
-	search_direction:   Search_Direction, // Whether to search forwards or backwards
-	search_last_match_row_index:   int,              // Index to the row where the current match was found in
+	in_stream:             io.Stream,                      // Stream to STDIN
+	orig_term:             psx.termios,                    // To remember original terminal state
+	sb:                    str.Builder,                    // To construct the string we print to the terminal
+	status_msg:            [STATUS_MAX_BUFFER_LENGTH]byte, // To display messages to the user (e.g., for search)
+	status_msg_len:        int,                            // The length of the written status message (used for truncating)
+	status_msg_time:       time.Tick,                      // To hide the printed status message after a while
+	file_rows:             [dynamic]Row,                   // Holds the text of the loaded file
+	filename:              string,                         // Filename of the loaded file
+	file_dirty:            bool,                           // Whether the loaded file was modified
+	quit_times:            int,                            // If file dirty, the times the user has to quit before actually quitting
+	n_screen_cols:         int,                            // Available cols in the terminal
+	n_screen_rows:         int,                            // Available rows in the terminal
+	file_row_offset:       int,                            // The row of the file the user is currently scrolled to
+	file_col_offset:       int,                            // The col of the file the user is currently scrolled to
+	cursor_x:              int,                            // Where the cursor lies along the X axis (inside the file)
+	cursor_y:              int,                            // Where the cursor lies along the Y axis (inside the file)
+	rcursor_x:             int,                            // Where the cursor lies along the X axis (inside the file, as rendered)
+	search_direction:      Search_Direction,               // Whether to search forwards or backwards
+	search_last_match:     int,                            // Index to the row where the last match was found in
+	saved_highlight:       [dynamic]Highlight_Group,       // Syntax highlighting to restore for a search result line
+	saved_highlight_index: int,                            // Index to the row where we will restore the syntax highlight
+	current_syntax:      int,                            // Index to the language of the loaded text, determines syntax highlighting
 }
 
 g_state: State
@@ -114,7 +200,6 @@ die :: proc(format: string, args: ..any) -> ! {
 	fmt.eprint("\r\n")
 	// We have to use psx.exit instead of, e.g., os.exit, to make sure that
 	// the atexit we registered to disable the raw mode is not skipped.
-	// TODO: Check if we can use defer instead
 	psx.exit(1)
 }
 
@@ -138,7 +223,8 @@ enable_raw_mode :: proc() {
 	//          (disable output processing)
 	//  BRKINT, INPCK, ISTRIP: more ancient stuff
 	// Add
-	//  CS8: so that character size is 8 bits per size (also ancient stuff)
+	//  CS8: so that character size is 8 bits per byte (also ancient stuff)
+	//       (CS8 is currently broken https://github.com/odin-lang/Odin/issues/6454)
 	raw.c_cflag += {.CS8}
 	raw.c_iflag -= {.BRKINT, .ICRNL,  .INPCK,  .ISTRIP, .IXON}
 	raw.c_lflag -= {.ECHO,   .ICANON, .IEXTEN, .ISIG}
@@ -173,7 +259,6 @@ cursor_x_to_rcursor_x :: proc(row: Row, cursor_x: int) -> (rcursor_x: int) {
 		}
 		rcursor_x += 1
 	}
-	// In case the provided cursor_x was out of range
 	return
 }
 
@@ -198,6 +283,282 @@ rcursor_x_to_cursor_x :: proc(row: Row, rcursor_x: int) -> (cursor_x: int) {
 	return
 }
 
+is_digit :: proc(c: u8) -> bool {
+	return '0' <= c && c <= '9'
+}
+
+@(private) _space := [256]u8{'\t'=1, '\n'=1, '\v'= 1, '\f'=1, '\r'=1, ' '=1}
+is_space :: proc(c: u8) -> bool {
+	return _space[c] != 0
+}
+
+@(private) _separator := [256]u8{
+	',' = 1,
+	'.' = 1,
+	'(' = 1,
+	')' = 1,
+	'+' = 1,
+	'-' = 1,
+	'/' = 1,
+	'*' = 1,
+	'=' = 1,
+	'~' = 1,
+	'%' = 1,
+	'<' = 1,
+	'>' = 1,
+	'[' = 1,
+	']' = 1,
+	';' = 1,
+}
+is_separator :: proc(c: u8) -> bool {
+	return is_space(c) || _separator[c] != 0
+}
+
+// Whether input text contains word. If the text continues after the
+// occurence of the word, contains_word returns true only if there's
+// a separator after the occurence of the word
+contains_word :: proc(text: string, word: string) -> bool {
+	if !str.has_prefix(text, word) {
+		return false
+	}
+	return len(text) == len(word) || is_separator(text[len(word)])
+}
+
+// TODO: Do a pass adding #no_bounds_check where appropriate
+// TODO: Do a pass iterating by reference in for loops where appropriate
+update_syntax :: proc(r: ^Row) {
+	// highlight characters correspond to render characters one to one
+	resize(&r.highlight, len(r.render))
+	// Default to the normal highlight group
+	slice.fill(r.highlight[:], Highlight_Group.NORMAL)
+
+	// Early return if there's no applicable syntax highlighting
+	if g_state.current_syntax == NO_SYNTAX_HIGHLIGHTING {
+		return
+	}
+
+	syntax := g_syntax_list[g_state.current_syntax]
+	slc := syntax.single_line_comment_start
+	mlc_start := syntax.multi_line_comment_start
+	mlc_end   := syntax.multi_line_comment_end
+
+	// We use these to track the previous character,
+	// so that we don't highlight numbers inside a word
+	// (e.g., the '8' in 'u8') as numbers
+	previous_highlight: Highlight_Group
+	// We initialize previous_was_separator to true,
+	// otherwise numbers at the beginning of the line
+	// wouldn't be highlighted as numbers
+	previous_was_separator := true
+	// Whether we're currently on a character inside a string.
+	// We use a byte here to directly store the string token
+	// (either " or ') to know when to exit
+	string_quote: byte
+
+	// We're inside a multi-line comment if we're not at the first row
+	// and the previous row was also inside an open multi-line comment
+	inside_multiline_comment := r.index > 0 && g_state.file_rows[r.index - 1].in_open_comment
+
+	char: byte
+	i: int
+	// Color all characters appropriately
+	char_loop: for i < len(r.render) {
+		char = r.render[i]
+		previous_highlight = i > 0 ? r.highlight[i - 1] : .NORMAL
+
+		// If the current syntax supports single-line comments
+		// and we're not currently inside a string, or inside
+		// a comment (because single-line comments shouldn't
+		// be recognized as such inside multi-line comments)
+		if slc != "" && !bool(string_quote) && !inside_multiline_comment {
+			rest := string(r.render[i:])
+			// If we're at the start of a single-line comment,
+			// (use has_prefix instead of contains_word because we don't care
+			//  about what the next characters after the slc are)
+			if str.has_prefix(rest, slc) {
+				// color everything from here to the end as a comment
+				slice.fill(r.highlight[i:], Highlight_Group.COMMENT)
+				break
+			}
+		}
+
+		// If the current syntax supports multi-line comments
+		// and we're not currently inside a string,
+		if mlc_start != "" && mlc_end != "" && !bool(string_quote) {
+			rest := string(r.render[i:])
+			// If we're already inside a multi-line comment,
+			if inside_multiline_comment {
+				// we can definitely color this character as commented out, and then
+				r.highlight[i] = .MULTILINE_COMMENT
+				// if we're at the end of the multi-line comment,
+				if str.has_prefix(rest, mlc_end) {
+					// we can highlight the entire multi_line_comment_end as a comment,
+					slice.fill(r.highlight[i:][:len(mlc_end)], Highlight_Group.MULTILINE_COMMENT)
+					// consume its characters,
+					i += len(mlc_end)
+					// and move on
+					inside_multiline_comment = false
+					previous_was_separator = true
+					continue
+				// If we're not at the end of the multi-line comment,
+				} else {
+					// we just consume this character and carry on
+					i += 1
+					continue
+				}
+			// If we're not already inside a multi-line comment, but we're
+			// at the beginning of a multi-line comment,
+			} else if str.has_prefix(rest, mlc_start) {
+				// we can highlight the entire multi_line_comment_start as a comment,
+				slice.fill(r.highlight[i:][:len(mlc_start)], Highlight_Group.MULTILINE_COMMENT)
+				// consume its characters,
+				i += len(mlc_start)
+				// and move on
+				inside_multiline_comment = true
+				continue
+			}
+		}
+
+		if .HIGHLIGHT_STRINGS in syntax.highlight_rules {
+			if bool(string_quote) {
+				r.highlight[i] = .STRING
+
+				// Support escaping quotes: if there's at least one more character
+				// after the escape, we remain inside the string,
+				if char == '\\' && i + 1 < len(r.render) {
+					// highlight the escaped character as string as well,
+					r.highlight[i + 1] = .STRING
+					// and consume it, too
+					i += 2
+					continue
+				}
+
+				// If the current character matches the initial string token
+				// (" or '), we're at the end of the string
+				if char == string_quote {
+					// Set to zero so that bool(string_quote) evaluates to false
+					string_quote = 0
+				}
+
+				i += 1
+				// If we're done highlighting the string, the closing quote
+				// is considered to be a separator
+				previous_was_separator = true
+				continue
+			} else {
+				if char == '"' || char == '\'' {
+					// Mark that we're inside a string, and store the beginning quote
+					string_quote = char
+					r.highlight[i] = .STRING
+					i += 1
+					continue
+				}
+			}
+		}
+
+		if .HIGHLIGHT_NUMBERS in syntax.highlight_rules {
+			if (is_digit(char) && (previous_was_separator || previous_highlight == .NUMBER)) ||
+			// Make sure to also highlight decimal points as numbers
+			(char == '.' && previous_highlight == .NUMBER ) {
+				r.highlight[i] = .NUMBER
+				i += 1
+				previous_was_separator = false
+				continue
+			}
+		}
+
+		// Let's check for whether we're at a keyword or type
+		if previous_was_separator  {
+			rest := string(r.render[i:])
+
+			for keyword in syntax.keywords {
+				// If we're at the start of a keyword,
+				if contains_word(rest, keyword) {
+					// color everything from here to the end of the keyword,
+					slice.fill(r.highlight[i:][:len(keyword)], Highlight_Group.KEYWORD)
+					// consume the rest of the keyword,
+					i += len(keyword)
+					previous_was_separator = false
+					// and continue iterating over the row characters
+					continue char_loop
+				}
+			}
+
+			for type in syntax.types {
+				// If we're at the start of a type,
+				if contains_word(rest, type) {
+					// color everything from here to the end of the type,
+					slice.fill(r.highlight[i:][:len(type)], Highlight_Group.TYPE)
+					// consume the rest of the type,
+					i += len(type)
+					previous_was_separator = false
+					// and continue iterating over the row characters
+					continue char_loop
+				}
+			}
+		}
+
+		previous_was_separator = is_separator(char)
+		i += 1
+	}
+
+	comment_changed := r.in_open_comment != inside_multiline_comment
+	// Mark whether the current row is inside an open multi-line comment
+	r.in_open_comment = inside_multiline_comment
+	// If the status of whether the current row is inside an open multi-line
+	// comment didn't change, then the highlighting of the next row will not
+	// have to change. However, if the status of the current row, the highlighting
+	// of the next row (and possibly more than one row) will have to change as well.
+	// For example, if the user adds a multi_line_comment_start at the first row,
+	// we might have to highlight the rest of the file as commented out.
+	// So what we do is, if the status changed, we update the syntax of the next
+	// row too. That way, the changes propagate throughout the file, until the
+	// multi-line comment is closed (i.e., the status of one of the rows remains
+	// unchanged)
+	if comment_changed && r.index + 1 < len(g_state.file_rows) {
+		update_syntax(&g_state.file_rows[r.index + 1])
+	}
+}
+
+syntax_to_color :: proc(hl: Highlight_Group) -> int {
+	switch hl {
+	case .NORMAL:                         return COLOR_FOREGROUND_DEFAULT
+	case .COMMENT, .MULTILINE_COMMENT:    return COLOR_FOREGROUND_CYAN
+	case .KEYWORD:                        return COLOR_FOREGROUND_GREEN
+	case .TYPE:                           return COLOR_FOREGROUND_YELLOW
+	case .STRING:                         return COLOR_FOREGROUND_MAGENTA
+	case .NUMBER:                         return COLOR_FOREGROUND_RED
+	case .MATCH:                          return COLOR_FOREGROUND_BLUE
+	// Unknown highlight group
+	case:                                 return COLOR_FOREGROUND_WHITE
+	}
+}
+
+select_syntax_highlight :: proc() {
+	// Unset the current language
+	g_state.current_syntax = NO_SYNTAX_HIGHLIGHTING
+	// If there's no loaded file, we won't do any highlighting
+	if g_state.filename == "" {
+		return
+	}
+	extension := os.ext(g_state.filename)
+	// See if there's syntax highlighting support for the loaded file type
+	for language, index in g_syntax_list {
+		for ext in language.file_extensions {
+			// If there is,
+			if ext == extension {
+				// select the appropraite syntax highlighting,
+				g_state.current_syntax = index
+				// and make sure to re-highlight all of the loaded text
+				for &row in g_state.file_rows {
+					update_syntax(&row)
+				}
+				return
+			}
+		}
+	}
+}
+
 update_row :: proc(r: ^Row) {
 	clear(&r.render)
 	for b in r.raw {
@@ -210,13 +571,21 @@ update_row :: proc(r: ^Row) {
 			append(&r.render, b)
 		}
 	}
+
+	update_syntax(r)
 }
 
 insert_row :: proc(at: int, data: []byte) {
 	if at < 0 || at > len(g_state.file_rows) {
 		return
 	}
+	// Make sure to increment the index of the rows after the
+	// one we inserted
+	for &row in g_state.file_rows[at:] {
+		row.index += 1
+	}
 	row: Row
+	row.index = at
 	append(&row.raw, ..data)
 	update_row(&row)
 	inject_at(&g_state.file_rows, at, row)
@@ -242,9 +611,6 @@ insert_newline :: proc() {
 	g_state.cursor_x = 0
 }
 
-// TODO: Move row append and inject to separate procs
-// TODO: We need to check if we need to split in insert row, append row, etc.
-// NOTE: make sure we also do g_state.file_dirty = true inside append row
 insert_character :: proc(b: byte) {
 	n_rows := len(g_state.file_rows)
 	if g_state.cursor_y == n_rows {
@@ -258,7 +624,6 @@ insert_character :: proc(b: byte) {
 	g_state.file_dirty = true
 }
 
-// TODO: split to row_del_character and editor_del_character?
 del_character :: proc() {
 	// The cursor is after the end of the file, so there's nothing to delete
 	if g_state.cursor_y >= len(g_state.file_rows) {
@@ -282,20 +647,23 @@ del_character :: proc() {
 		g_state.cursor_x -= 1
 		g_state.file_dirty = true
 	} else {
+		at := g_state.cursor_y
 		// we have to effectively append this row to the previous one
 		// in place of the previous row's newline
-		previous_row := &g_state.file_rows[g_state.cursor_y - 1]
+		previous_row := &g_state.file_rows[at - 1]
 		// Move the cursor all the way to the end of the previous row
 		g_state.cursor_x = len(previous_row.raw)
-		// TODO: Check if this is efficient enough, or whether we can do it
-		// some other way (i.e., is this implemented with memcopy under the hood?)
 		// First, append the current row to the previous row,
 		append(&previous_row.raw, ..current_row.raw[:])
 		update_row(previous_row)
 		// And then, remove the current row
-		delete(current_row.raw)
-		delete(current_row.render)
+		destroy_row(current_row)
 		ordered_remove(&g_state.file_rows, g_state.cursor_y)
+		// Make sure to decrement the index of the rows after the
+		// one we deleted
+		for &row in g_state.file_rows[at:] {
+			row.index -= 1
+		}
 		g_state.cursor_y -= 1
 		g_state.file_dirty = true
 	}
@@ -307,12 +675,18 @@ open_file :: proc(filename: string) {
 		die("read_entire_file failure: %v", err)
 	}
 	defer delete(data)
+
+	delete(g_state.filename)
+	g_state.filename = str.clone(filename)
+
+	// Select the syntax highlighting according to the loaded file type
+	select_syntax_highlight()
+
 	it := data
 	for line in bytes.split_iterator(&it, {'\n'}) {
 		insert_row(len(g_state.file_rows), bytes.trim_right(line, {'\r'}))
 	}
-	delete(g_state.filename)
-	g_state.filename = str.clone(filename)
+
 	g_state.file_dirty = false
 }
 
@@ -331,11 +705,13 @@ write_file :: proc(filename: string, data: []byte) -> (err: os.Error) {
 save_file :: proc() -> (ok: bool) {
 	if g_state.filename == "" {
 		ret: bool
-		g_state.filename, ret = prompt("Save as: %s", nil)
+		g_state.filename, ret = prompt("Save as: %s (ESC to cancel)", nil)
 		if !ret {
 			set_status_msg("Save aborted")
 			return
 		}
+		// Also select the syntax highlighting according to the chosen file type
+		select_syntax_highlight()
 	}
 	
 	buf: [dynamic]byte
@@ -358,10 +734,20 @@ save_file :: proc() -> (ok: bool) {
 }
 
 find_callback :: proc(query: string, key: int) {
+	// If we have a saved match result syntax highlighting to restore,
+	if len(g_state.saved_highlight) > 0 {
+		// grab the row to restore to the saved highlighting,
+		row := &g_state.file_rows[g_state.saved_highlight_index]
+		// restore the saved highlighting,
+		copy(row.highlight[:], g_state.saved_highlight[:])
+		// and mark that there's no saved highlighting to restore in the future
+		clear(&g_state.saved_highlight)
+	}
+
 	if key == ENTER_KEY || key == ESC {
 		// Reset the search state to its defaults
 		g_state.search_direction = .Forwards
-		g_state.search_last_match_row_index = NO_SEARCH_MATCH
+		g_state.search_last_match = NO_SEARCH_MATCH
 		return
 	} else if key == ARROW_RIGHT || key == ARROW_DOWN {
 		g_state.search_direction = .Forwards
@@ -370,17 +756,17 @@ find_callback :: proc(query: string, key: int) {
 	} else {
 		// Reset the search state to its defaults
 		g_state.search_direction = .Forwards
-		g_state.search_last_match_row_index = NO_SEARCH_MATCH
+		g_state.search_last_match = NO_SEARCH_MATCH
 	}
 
 	// If there wasn't a last match, we search forwards for the next match
-	if g_state.search_last_match_row_index == NO_SEARCH_MATCH {
+	if g_state.search_last_match == NO_SEARCH_MATCH {
 		g_state.search_direction = .Forwards
 	}
 
 	// Search the loaded file contents for the query
 	b_query := transmute([]byte)query
-	current_match_index := g_state.search_last_match_row_index
+	current_match_index := g_state.search_last_match
 	current_row: Row
 	for _ in g_state.file_rows {
 		// Update the current row index according to the search direction
@@ -390,8 +776,12 @@ find_callback :: proc(query: string, key: int) {
 			current_match_index -= 1
 		}
 
-		// Make sure the current index isn't out of bounds
-		current_match_index = clamp(current_match_index, 0, len(g_state.file_rows) - 1)
+		// Wrap around when we reach the beginning/end of the file
+		if current_match_index < 0 {
+			current_match_index = len(g_state.file_rows) - 1
+		} else if current_match_index > len(g_state.file_rows) - 1 {
+			current_match_index = 0
+		}
 
 		current_row = g_state.file_rows[current_match_index]
 		// Search the current row for the query
@@ -399,7 +789,7 @@ find_callback :: proc(query: string, key: int) {
 		// If there was a match,
 		if at >= 0 {
 			// Update the last match row index
-			g_state.search_last_match_row_index = current_match_index
+			g_state.search_last_match = current_match_index
 			// Place the cursor at the start of the match
 			g_state.cursor_y = current_match_index
 			g_state.cursor_x = rcursor_x_to_cursor_x(current_row, at)
@@ -408,6 +798,11 @@ find_callback :: proc(query: string, key: int) {
 			// matching line will be at the top of the screen. That way, the user doesn't
 			// have to go looking for the matching line
 			g_state.file_row_offset = len(g_state.file_rows)
+			// Back up the current syntax highlighting to restore after the search
+			append(&g_state.saved_highlight, ..current_row.highlight[:])
+			g_state.saved_highlight_index = current_match_index
+			// Color the match appropriately
+			slice.fill(current_row.highlight[at:at+len(query)], Highlight_Group.MATCH)
 			break
 		}
 	}
@@ -420,13 +815,15 @@ find :: proc() {
 	saved_coloff := g_state.file_col_offset
 	saved_rowoff := g_state.file_row_offset
 
-	_, ok := prompt("Search: %s (Use ESC/Arrows/Enter)", find_callback)
+	query, ok := prompt("Search: %s (Use ESC/Arrows/Enter)", find_callback)
 	// Restore cursor position if user aborted search
 	if !ok {
 		g_state.cursor_x = saved_cx
 		g_state.cursor_y = saved_cy
 		g_state.file_col_offset = saved_coloff
 		g_state.file_row_offset = saved_rowoff
+	} else {
+		delete(query)
 	}
 }
 
@@ -468,23 +865,32 @@ init :: proc() {
 	// to quit multiple times before finally letting them quit
 	g_state.quit_times = QUIT_TIMES
 
-	g_state.search_last_match_row_index = NO_SEARCH_MATCH
+	g_state.search_last_match = NO_SEARCH_MATCH
+
+	// If current language is unset, that means there's no syntax highlighting to apply
+	g_state.current_syntax = NO_SYNTAX_HIGHLIGHTING
+}
+
+destroy_row :: proc(r: ^Row) {
+	delete(r.raw)
+	delete(r.render)
+	delete(r.highlight)
 }
 
 // We don't use this in release builds, since the OS can just reclaim
 // all leaked memory on exit. We just use this in debug builds so that
 // these allocations don't hide actual leak problems
-de_init :: proc() {
-	for row in g_state.file_rows {
-		delete(row.raw)
-		delete(row.render)
+destroy_state :: proc(s: ^State) {
+	for &row in s.file_rows {
+		destroy_row(&row)
 	}
-	delete(g_state.file_rows)
-	delete(g_state.filename)
-	str.builder_destroy(&g_state.sb)
+	delete(s.file_rows)
+	delete(s.filename)
+	delete(s.saved_highlight)
+	str.builder_destroy(&s.sb)
 }
 
-// TODO: Use Odin loggers?
+// TODO: Use https://pkg.odin-lang.org/core/log/ instead
 log :: proc(format: string, args: ..any) -> (ok: bool) {
 	f, err := os.open(LOGS_FILENAME, os.File_Flags{.Append, .Create, .Write})
 	if err != nil {
@@ -553,7 +959,7 @@ read_key :: proc() -> (key: int, err: os.Error) {
 			return
 		}
 		if seq0 == '[' {
-			if seq1 >= '0' && seq1 <= '9' {
+			if is_digit(seq1) {
 				seq2, ok2 := read_sequence() or_return
 				if !ok2 {
 					return
@@ -750,10 +1156,52 @@ draw_rows :: proc(sb: ^str.Builder) {
 				str.write_byte(sb, '~')
 			}
 		} else {
+			// Grab the range of the render characters that can be drawn in the screen
 			row := &g_state.file_rows[file_row]
 			start := min(g_state.file_col_offset, len(row.render))
 			end := min(start + g_state.n_screen_cols, len(row.render))
-			str.write_string(sb, string(row.render[start:end]))
+
+			hl: Highlight_Group
+			char: byte
+			// Used to know when the current highlight color is different
+			// than the previous one
+			current_color := NO_FOREGROUND_COLOR_SET
+			color: int
+			// Color each render character according to the highlight group it belongs
+			for index in start..<end {
+				char = row.render[index]
+				// Make sure we handle unprintable characters.
+				// If it's a control character,
+				if is_control(char) {
+					// if it's in the alphabetic range (e.g., 'Ctrl+A'), we convert it
+					// to the corresponding character in the alphabetic range (e.g., 'A'),
+					// by adding '@' to it, which preceds the A-Z characters in ASCII.
+					// Otherwise, we don't know how to print it, so we print '?'
+					symbol := char <= 26 ? '@' + char : '?'
+					// We also make sure to paint the character in inverted colors,
+					// to differentiate unprintable characters from printable ones
+					str.write_string(sb, COLOR_ATTRIBUTES_INVERTED)
+					str.write_byte(sb, symbol)
+					str.write_string(sb, COLOR_ATTRIBUTES_RESET)
+					// If we're currently painting characters with a color other than
+					// the default,
+					if current_color != NO_FOREGROUND_COLOR_SET {
+						// Make sure to re-set the color, because COLOR_ATTRIBUTES_RESET
+						// resets *everything*, including the foreground color we previously set
+						fmt.sbprintf(sb, SET_FOREGROUND_COLOR, current_color)
+					}
+				}
+				hl = row.highlight[index]
+				color = syntax_to_color(hl)
+				// Only update the highlight color if it changed
+				if color != current_color {
+					current_color = color
+					fmt.sbprintf(sb, SET_FOREGROUND_COLOR, color)
+				}
+				str.write_byte(sb, char)
+			}
+			// Make sure to reset to default when we're done
+			fmt.sbprintf(sb, SET_FOREGROUND_COLOR, COLOR_FOREGROUND_DEFAULT)
 		}
 		str.write_string(sb, CLEAR_LINE_AFTER_CURSOR)
 		str.write_string(sb, "\r\n")
@@ -761,7 +1209,7 @@ draw_rows :: proc(sb: ^str.Builder) {
 }
 
 draw_status_line :: proc(sb: ^str.Builder) {
-	str.write_string(sb, INVERTED_COLORS)
+	str.write_string(sb, COLOR_ATTRIBUTES_INVERTED)
 
 	name := g_state.filename if g_state.filename != "" else "[No Name]"
 	// Truncate long filenames
@@ -770,7 +1218,7 @@ draw_status_line :: proc(sb: ^str.Builder) {
 	modified := " (modified)" if g_state.file_dirty else ""
 
 	n_rows := len(g_state.file_rows)
-	sbuf, rbuf: [80]byte
+	sbuf, rbuf: [STATUS_MAX_BUFFER_LENGTH]byte
 	status: string
 	if n_rows > 0 {
 		status = fmt.bprintf(sbuf[:], "%v - %v lines%v", name, n_rows, modified)
@@ -781,20 +1229,40 @@ draw_status_line :: proc(sb: ^str.Builder) {
 	n := min(len(status), g_state.n_screen_cols)
 	str.write_string(sb, status[:n])
 
-	rstatus := fmt.bprintf(rbuf[:], "%v/%v", g_state.cursor_y + 1, len(g_state.file_rows))
+	// Determine the filetype of the loaded text
+	filetype: string
+	current_syntax := g_state.current_syntax
+	if current_syntax != NO_SYNTAX_HIGHLIGHTING {
+		filetype = g_syntax_list[current_syntax].name
+	} else {
+		filetype = "no filetype"
+	}
+
+	right_status: string
+	// If there are loaded text rows,
+	if n_rows > 0 {
+		// include the current and total number of rows,
+		right_status = fmt.bprintf(rbuf[:], "%v | %v/%v",
+		                       filetype,
+								     g_state.cursor_y + 1,
+								     len(g_state.file_rows))
+	} else {
+		// otherwise, just include the type of the loaded text
+		right_status = fmt.bprintf(rbuf[:], "%v", filetype)
+	}
 	gap := g_state.n_screen_cols - n
-	show_right := gap >= len(rstatus) && n_rows > 0
+	show_right := gap >= len(right_status)
 	if show_right {
-		gap -= len(rstatus)
+		gap -= len(right_status)
 	}
 
 	for _ in 0..<gap {
 		str.write_byte(sb, ' ')
 	}
 	if show_right {
-		str.write_string(sb, rstatus)
+		str.write_string(sb, right_status)
 	}
-	str.write_string(sb, NORMAL_COLORS)
+	str.write_string(sb, COLOR_ATTRIBUTES_RESET)
 	// 1 line to make room for the status message
 	str.write_string(sb, "\r\n")
 }
@@ -913,7 +1381,7 @@ main :: proc() {
 		context.allocator = mem.tracking_allocator(&track)
 
 		defer {
-			de_init()
+			destroy_state(&g_state)
 			if len(track.allocation_map) > 0 {
 				log("=== %v allocations not freed: ===", len(track.allocation_map))
 				for _, entry in track.allocation_map {

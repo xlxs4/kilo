@@ -1,0 +1,12 @@
+This is a smol CLI text editor, based on Antirez's kilo editor, in Odin.
+It's largely a port of [the snaptoken kilo tutorial](https://viewsourcecode.org/snaptoken/kilo/index.html).
+
+Currently, the editor doesn't handle non-ASCII character sets (like UTF-8), since it operates on raw bytes
+and is not rune/codepoint-aware.
+Also, the editor code uses some linux-specific syscalls.
+
+The editor supports primitive syntax highlighting (single and multi-line comments, keywords, types,
+numbers, strings).
+Some syntax definitions for C and Odin are builtin.
+It has incremental search, and has rudimentary keybind support for navigation (Page Up/Page Down/Home/End).
+Lastly, being a CLI editor, it should treat your terminal with love and care
